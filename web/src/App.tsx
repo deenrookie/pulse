@@ -359,7 +359,13 @@ export default function App() {
             <span className="dot" />
             <span className="txt">{pulse.connected ? proxyShort : 'offline'}</span>
           </div>
-          <button className="rail-collapse" onClick={toggleRail}>
+          <button
+            className="rail-collapse"
+            onClick={toggleRail}
+            aria-label={railCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            title={railCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!railCollapsed}
+          >
             <Icon name="chevronsLeft" size={15} />
             <span className="txt">Collapse</span>
           </button>
@@ -375,6 +381,7 @@ export default function App() {
           <div className="spacer" />
           <button
             className="banner-search"
+            aria-label="Search traffic and repeater"
             title="Deep search across traffic + repeater — requests & responses"
             onClick={() => window.dispatchEvent(new CustomEvent('pulse:open-search'))}
           >

@@ -1,47 +1,108 @@
-# Build the three release archives (same layout as previous releases):
-#   pulse_<ver>_windows_amd64.zip      pulse.exe + README.md
-#   pulse_<ver>_linux_amd64.tar.gz     pulse    + README.md (0o755)
-#   pulse_<ver>_darwin_arm64.tar.gz    pulse    + README.md (0o755)
-$ErrorActionPreference = "Stop"
-$ver = "0.3.11"
-$repo = "C:/Users/Deen/Documents/GitHub/pulse"
-$out = "$repo/dist-release"
-Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Path $out | Out-Null
-
-$targets = @(
-    @{ Goos = "windows"; Goarch = "amd64"; Ext = ".exe"; Archive = "pulse_${ver}_windows_amd64.zip" },
-    @{ Goos = "linux";   Goarch = "amd64"; Ext = "";     Archive = "pulse_${ver}_linux_amd64.tar.gz" },
-    @{ Goos = "darwin";  Goarch = "arm64"; Ext = "";     Archive = "pulse_${ver}_darwin_arm64.tar.gz" }
+# Use an isolated source copy with fresh web/dist; no input is modified or deleted.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$SourceRoot,
+    [Parameter(Mandatory = $true)][string]$FrontendDist,
+    [Parameter(Mandatory = $true)][string]$OutputRoot,
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.3.12'
 )
-foreach ($t in $targets) {
-    $bin = "$out/pulse-$($t.Goos)-$($t.Goarch)$($t.Ext)"
-    $env:GOOS = $t.Goos; $env:GOARCH = $t.Goarch
-    go build -ldflags "-s -w" -o $bin ./cmd/pulse
-    if ($LASTEXITCODE -ne 0) { throw "build failed for $($t.Goos)/$($t.Goarch)" }
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+# Resolve-Path/GetFullPath do not resolve junction targets. Reject links in
+# every existing ancestor before creating output or invoking a build tool.
+function Assert-PlainPath([string]$Path) {
+    $cursor = [IO.Path]::GetFullPath($Path)
+    while ($cursor) {
+        $item = Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Reparse points are not allowed in release paths: $cursor"
+        }
+        $parent = [IO.Path]::GetDirectoryName($cursor)
+        if ($parent -eq $cursor) { break }
+        $cursor = $parent
+    }
 }
-
-# windows zip (archive carries the plain pulse.exe name, matching the README install command)
-Copy-Item "$out/pulse-windows-amd64.exe" "$out/pulse.exe" -Force
-Compress-Archive -Path "$out/pulse.exe", "$repo/README.md" -DestinationPath "$out/pulse_${ver}_windows_amd64.zip" -Force
-Remove-Item "$out/pulse.exe"
-
-# tar.gz with explicit 0o755 on the binary (Compress/Tar lose the mode)
-python - @'
-import tarfile, sys, os
-ver = "0.3.11"
-out = r"C:/Users/Deen/Documents/GitHub/pulse/dist-release"
-repo = r"C:/Users/Deen/Documents/GitHub/pulse"
-for plat in ("linux_amd64", "darwin_arm64"):
-    path = os.path.join(out, f"pulse_{ver}_{plat}.tar.gz")
-    with tarfile.open(path, "w:gz") as tf:
-        bin = {"linux_amd64": "pulse-linux-amd64", "darwin_arm64": "pulse-darwin-arm64"}[plat]
-        ti = tf.gettarinfo(os.path.join(out, bin), arcname="pulse")
-        ti.mode = 0o755
-        with open(os.path.join(out, bin), "rb") as f:
-            tf.addfile(ti, f)
-        tf.add(os.path.join(repo, "README.md"), arcname="README.md")
-    print("wrote", path)
+foreach ($path in @($SourceRoot, $FrontendDist, $OutputRoot)) {
+    if (-not [IO.Path]::IsPathRooted($path)) { throw "Use absolute paths: $path" }
+    Assert-PlainPath $path
+}
+$repo = (Resolve-Path -LiteralPath $SourceRoot).Path
+$frontend = (Resolve-Path -LiteralPath $FrontendDist).Path
+$out = [IO.Path]::GetFullPath($OutputRoot)
+$workspace = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+Assert-PlainPath $workspace
+function Test-Within([string]$Child, [string]$Parent) {
+    $prefix = $Parent.TrimEnd([char[]]'\/') + [IO.Path]::DirectorySeparatorChar
+    return $Child.Equals($Parent, [StringComparison]::OrdinalIgnoreCase) -or $Child.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+}
+foreach ($inputPath in @($repo, $frontend, $workspace)) {
+    if ((Test-Within $out $inputPath) -or (Test-Within $inputPath $out)) { throw 'Output must be independent of inputs and the script workspace.' }
+}
+if (Test-Path -LiteralPath $out) { throw "Output must not exist: $out" }
+foreach ($required in @('go.mod', 'cmd/pulse/main.go', 'README.md', 'web/dist/index.html', 'web/dist/sw.js')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $repo $required) -PathType Leaf)) { throw "Missing source input: $required" }
+}
+if ((Get-Content -LiteralPath (Join-Path $repo 'cmd/pulse/main.go') -Raw) -notmatch ('var version = "' + [regex]::Escape($Version) + '"')) { throw 'Source version does not match release version.' }
+function Get-DistManifest([string]$Root) {
+    Assert-PlainPath $Root
+    foreach ($entry in Get-ChildItem -LiteralPath $Root -Recurse -Force) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Frontend must not contain links.' }
+    }
+    @(Get-ChildItem -LiteralPath $Root -Recurse -File | ForEach-Object {
+        if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Frontend must not contain links.' }
+        $_.FullName.Substring($Root.Length).Replace('\', '/') + ' ' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+    } | Sort-Object)
+}
+$expected = Get-DistManifest $frontend
+$actual = Get-DistManifest (Join-Path $repo 'web/dist')
+if ($expected.Count -eq 0 -or (Compare-Object $expected $actual)) { throw 'Embedded dist differs from the supplied fresh frontend.' }
+New-Item -ItemType Directory -Path $out | Out-Null
+$targets = @(
+    @{ Goos = 'windows'; Goarch = 'amd64'; Ext = '.exe' },
+    @{ Goos = 'linux'; Goarch = 'amd64'; Ext = '' },
+    @{ Goos = 'darwin'; Goarch = 'arm64'; Ext = '' }
+)
+$saved = @{}
+foreach ($key in @('GOOS','GOARCH','CGO_ENABLED')) { $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process') }
+$records = @()
+Push-Location -LiteralPath $repo
+try {
+    foreach ($target in $targets) {
+        $env:GOOS = $target.Goos; $env:GOARCH = $target.Goarch; $env:CGO_ENABLED = '0'
+        $bin = Join-Path $out "pulse-$($target.Goos)-$($target.Goarch)$($target.Ext)"
+        & go build -mod=readonly -trimpath -buildvcs=false -ldflags '-s -w' -o $bin ./cmd/pulse
+        $code = $LASTEXITCODE
+        $records += @{ platform = "$($target.Goos)/$($target.Goarch)"; exit_code = $code; binary = $bin }
+        if ($code -ne 0) { throw "Build failed: $($target.Goos)/$($target.Goarch), exit $code" }
+    }
+    $pack = @'
+import hashlib, pathlib, sys, tarfile, zipfile
+repo, out, version = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+for platform in ('windows_amd64', 'linux_amd64', 'darwin_arm64'):
+    windows = platform.startswith('windows')
+    binary = out / ('pulse-' + platform.replace('_', '-') + ('.exe' if windows else ''))
+    archive = out / ('pulse_' + version + '_' + platform + ('.zip' if windows else '.tar.gz'))
+    if windows:
+        with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED) as z:
+            z.write(binary, 'pulse.exe')
+            z.write(repo / 'README.md', 'README.md')
+    else:
+        with tarfile.open(archive, 'x:gz') as t:
+            for path, name, mode in [(binary, 'pulse', 0o755), (repo / 'README.md', 'README.md', 0o644)]:
+                info = t.gettarinfo(str(path), arcname=name)
+                info.mode = mode
+                info.uid = info.gid = 0
+                info.uname = info.gname = ''
+                with path.open('rb') as f: t.addfile(info, f)
+archives = sorted([*out.glob('*.zip'), *out.glob('*.tar.gz')])
+(out / 'SHA256SUMS').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n' for p in archives), encoding='utf-8')
+print((out / 'SHA256SUMS').read_text())
 '@
-
-Get-ChildItem $out | Select-Object Name, Length | Format-Table
+    $pack | & python - $repo $out $Version
+    if ($LASTEXITCODE -ne 0) { throw "Packaging failed: exit $LASTEXITCODE" }
+} finally {
+    $records | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'build-records.json') -Encoding utf8
+    Pop-Location
+    foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') }
+}
+Get-ChildItem -LiteralPath $out | Select-Object Name, Length

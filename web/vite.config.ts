@@ -1,10 +1,11 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import { pulsePwa } from './pwa-plugin'
 
 // Dev server proxies API/SSE to the Go backend; the Host header is rewritten
 // (changeOrigin) to satisfy the backend's host validation.
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), pulsePwa()],
   server: {
     port: 5175,
     strictPort: true,

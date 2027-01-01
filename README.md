@@ -52,19 +52,19 @@ Pipeline order: `plugins → rewrite rules → intercept → upstream`; stored f
 
 ```bash
 # macOS (Apple Silicon)
-curl -L https://github.com/deenrookie/pulse/releases/download/v0.3.11/pulse_0.3.11_darwin_arm64.tar.gz | tar xz && chmod +x pulse && ./pulse
+curl -L https://github.com/deenrookie/pulse/releases/download/v0.3.12/pulse_0.3.12_darwin_arm64.tar.gz | tar xz && chmod +x pulse && ./pulse
 
 # Linux (x64)
-curl -L https://github.com/deenrookie/pulse/releases/download/v0.3.11/pulse_0.3.11_linux_amd64.tar.gz | tar xz && chmod +x pulse && ./pulse
+curl -L https://github.com/deenrookie/pulse/releases/download/v0.3.12/pulse_0.3.12_linux_amd64.tar.gz | tar xz && chmod +x pulse && ./pulse
 ```
 
 ```powershell
 # Windows (x64) — PowerShell
-curl.exe -L -o pulse.zip https://github.com/deenrookie/pulse/releases/download/v0.3.11/pulse_0.3.11_windows_amd64.zip
-Expand-Archive pulse.zip -Force; .\pulse.exe
+curl.exe -L -o pulse.zip https://github.com/deenrookie/pulse/releases/download/v0.3.12/pulse_0.3.12_windows_amd64.zip
+Expand-Archive pulse.zip -DestinationPath pulse-0.3.12 -Force; .\pulse-0.3.12\pulse.exe
 ```
 
-Each archive carries `pulse` (binary with the web UI embedded) and `README.md`. Newer releases: swap the version in the URL.
+Each archive carries `pulse` (`pulse.exe` on Windows, with the web UI embedded) and `README.md`. Verify downloaded archives against the release's `SHA256SUMS`. Newer releases: swap the version in the URL.
 
 Or build from source:
 

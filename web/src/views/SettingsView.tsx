@@ -4,6 +4,7 @@ import type { UpdateInfo } from '../api'
 import type { PulseState } from '../state'
 import { useEffect, useState } from 'react'
 import SharingSettings from '../components/SharingSettings'
+import { PwaSettings } from '../components/PwaControls'
 import { applyFontSize, loadFontSize, FONT_DEFAULT, FONT_MIN, FONT_MAX } from '../ui/fontSize'
 
 export default function SettingsView({ pulse }: { pulse: PulseState }) {
@@ -161,6 +162,7 @@ export default function SettingsView({ pulse }: { pulse: PulseState }) {
     <div className="view">
       <div className="settings-wrap">
         <div className="settings">
+        <PwaSettings />
         <SharingSettings />
         <div className="card">
           <h3>

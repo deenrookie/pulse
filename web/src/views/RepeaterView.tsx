@@ -13,9 +13,9 @@ import Empty from '../ui/Empty'
 import ContextMenu, { type MenuItem } from '../components/ContextMenu'
 import MarkEditor, { type Mark } from '../ui/MarkEditor'
 import { colorTriplet } from '../ui/palette'
-import { bodyToText, copyToClipboard, createRepeaterTab, encodeBody, listRepeater, updateRepeaterTab } from '../api'
+import { bodyToText, copyToClipboard, createRepeaterTab, encodeBody } from '../api'
 import { DiffView } from '../ui/Diff'
-import type { PulseState } from '../state'
+import type { PulseState, RepeaterRaw } from '../state'
 import type { RepeaterTab } from '../types'
 import { consumeRepeaterTab, lastRepeaterTab, pendingRepeaterTab } from '../repeaterNav'
 
@@ -48,7 +48,7 @@ function loadAutoCL(): boolean {
   }
 }
 
-function ApplyPluginButton({ raw, onApplied }: { raw: string; onApplied: (next: string) => void }) {
+function ApplyPluginButton({ raw, fallbackUrl, onApplied }: { raw: string; fallbackUrl: string; onApplied: (next: string, url: string) => void }) {
   const [open, setOpen] = useState(false)
   const [plugins, setPlugins] = useState<{ file: string; name: string }[]>([])
   const [result, setResult] = useState<PluginApplyResult | null>(null)
@@ -70,7 +70,7 @@ function ApplyPluginButton({ raw, onApplied }: { raw: string; onApplied: (next: 
   const apply = async (file: string) => {
     setBusy(true)
     try {
-      const parsed = rawToRequest(raw, 'https://example.com/')
+      const parsed = rawToRequest(raw, fallbackUrl)
       if ('error' in parsed) {
         setOpen(false)
         return
@@ -158,7 +158,7 @@ ${result.request.body}` : ''}
                       timestamp: '',
                       source: '',
                     } as never)
-                    onApplied(next)
+                    onApplied(next, result.request.url ?? fallbackUrl)
                     setShowResult(false)
                   }}
                 >
@@ -250,8 +250,7 @@ function RequestOptions({ autoCL, setAutoCL }: { autoCL: boolean; setAutoCL: (v:
 }
 
 export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; goProxy: () => void }) {
-  const [tabsMirror, setRepeaterTabsDirect] = useState<RepeaterTab[] | null>(null)
-  const tabs = tabsMirror ?? pulse.repeaterTabs
+  const tabs = pulse.repeaterTabs
   // Capture navigation intent before the first render. If the tab list is
   // still refreshing, keep this exact ID selected until it arrives instead
   // of briefly falling back to tabs[0] and writing that old tab to the URL.
@@ -269,16 +268,21 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
 
   // raw request buffer, tagged with the tab it belongs to so switching tabs
   // reloads it while typing in the same tab does not
-  const [raw, setRaw] = useState<{ text: string; __id: string | null } | null>(null)
-  // response history navigation (Burp-style): index into tab.history; null = latest
+  const [raw, setRaw] = useState<RepeaterRaw | null>(null)
+  const changeRaw = (next: RepeaterRaw) => {
+    pulse.editRepeaterDraft(next)
+    setRaw(next)
+  }
+  const flushDraft = pulse.flushRepeaterDraft
+  // request/response history navigation: index into tab.history; null = latest
   const [histIdx, setHistIdx] = useState<number | null>(null)
   const [autoCL, setAutoCL] = useState(loadAutoCL)
-  // request/response arrangement: stacked (default) or side-by-side
+  // request/response arrangement: side-by-side (default) or stacked
   const [layout, setLayout] = useState<'v' | 'h'>(() => {
     try {
-      return localStorage.getItem('pulse.repeater.layout') === 'h' ? 'h' : 'v'
+      return localStorage.getItem('pulse.repeater.layout') === 'v' ? 'v' : 'h'
     } catch {
-      return 'v'
+      return 'h'
     }
   })
   const toggleLayout = () =>
@@ -292,7 +296,7 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
       return next
     })
   const [sentAt, setSentAt] = useState<number>(0)
-  const [busy, setBusy] = useState(false)
+  const busy = currentId ? pulse.repeaterSending.has(currentId) : false
   const [err, setErr] = useState<string | null>(null)
 
   const saveMarks = (next: Record<string, Mark>) => {
@@ -303,11 +307,6 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
       /* ignore */
     }
   }
-
-  // keep the mirror in sync; pulse updates (delete/send) reset it
-  useEffect(() => {
-    setRepeaterTabsDirect((m) => (m && m.length !== pulse.repeaterTabs.length ? null : m))
-  }, [pulse.repeaterTabs])
 
   // deep link: #/repeater?tab=<id>
   useEffect(() => {
@@ -378,45 +377,19 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
   }, [currentId])
 
   useEffect(() => {
-    setHistIdx(null)
     if (!tab) {
       setRaw(null)
       return
     }
-    setRaw((prev) => (prev && prev.__id === currentId ? prev : { text: requestToRaw(tab.request), __id: currentId }))
+    setRaw((prev) => (prev && prev.__id === currentId ? prev : pulse.repeaterDrafts.get(currentId!)?.raw ?? { text: requestToRaw(tab.request), url: tab.request.url, __id: currentId }))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentId, tab?.updatedAt])
 
-  // draft auto-save: edits persist to the server even without sending, so a
-  // reload (or restart) never loses them. Debounced at 800ms; leaving the
-  // view or switching tabs flushes the pending text immediately.
-  const draftTimer = useRef<number | undefined>(undefined)
-  const draftRef = useRef<{ id: string; text: string } | null>(null)
-  const flushDraft = () => {
-    const d = draftRef.current
-    draftRef.current = null
-    if (!d) return
-    const t = tabs.find((x) => x.id === d.id)
-    if (!t) return
-    void updateRepeaterTab(d.id, rawToRequest(d.text, t.request.url))
-  }
-  useEffect(() => {
-    if (!raw || !currentId || raw.__id !== currentId) return
-    window.clearTimeout(draftTimer.current)
-    draftRef.current = { id: currentId, text: raw.text }
-    draftTimer.current = window.setTimeout(flushDraft, 800)
-    return () => window.clearTimeout(draftTimer.current)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [raw?.text, currentId])
-  // switching tabs or leaving the view: don't lose a pending edit
-  const prevIdRef = useRef(currentId)
-  useEffect(() => {
-    if (prevIdRef.current !== currentId) {
-      flushDraft()
-      prevIdRef.current = currentId
-    }
-  }, [currentId])
-  useEffect(() => flushDraft, [])
+  useEffect(() => setHistIdx(null), [currentId])
+
+  // Application-owned drafts and save tasks survive view unmounts.
+  const draftState = currentId ? pulse.repeaterDrafts.get(currentId) : undefined
+  const draftSaving = currentId ? pulse.repeaterSaving.has(currentId) || pulse.repeaterSending.has(currentId) : false
 
   const filteredTabs = useMemo(() => {
     const needle = search.trim().toLowerCase()
@@ -429,14 +402,14 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
   }, [tabs, search, marks])
 
   const send = async () => {
-    if (!currentId || !raw || !tab) return
+    if (!currentId || !raw || !tab || busy) return
     let text = raw.text
     // Burp-style auto Content-Length: the header always mirrors the exact
     // body size — inserted when missing, corrected when stale (requests
     // sent to Repeater carry the ORIGINAL Content-Length, so a body edit
     // leaves a wrong value behind), removed when the body is gone.
     if (autoCL) {
-      const parsed = rawToRequest(text, tab.request.url)
+      const parsed = rawToRequest(text, raw.url)
       let bodyBytes = 0
       try {
         bodyBytes = parsed.body ? atob(parsed.body).length : 0
@@ -461,11 +434,11 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
       const next = lines.join('\n')
       if (next !== text) {
         text = next
-        setRaw({ text, __id: currentId })
+        changeRaw({ ...raw, text })
       }
     }
-    const req = rawToRequest(text, tab.request.url)
-    setBusy(true)
+    const req = rawToRequest(text, raw.url)
+    changeRaw({ ...raw, text })
     setErr(null)
     setSentAt(Date.now())
     try {
@@ -473,8 +446,6 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
       setHistIdx(null) // follow the newest response
     } catch (e) {
       setErr((e as Error).message)
-    } finally {
-      setBusy(false)
     }
   }
 
@@ -487,10 +458,9 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
 
   const duplicateCurrent = async () => {
     if (!raw || !tab) return
-    const parsed = rawToRequest(raw.text, tab.request.url)
+    const parsed = rawToRequest(raw.text, raw.url)
     const t = await createRepeaterTab({ request: parsed })
-    const r = await listRepeater()
-    setRepeaterTabsDirect(r.tabs)
+    await pulse.repeaterRefresh()
     setSelected(t.id)
     pulse.notify(`Duplicated to ${t.id}`)
   }
@@ -527,12 +497,12 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
 
   const [shareSource, setShareSource] = useState<ShareSource | null>(null)
   const tabMenu = (t: RepeaterTab): MenuItem[] => [
-    { label: 'Send to Intruder', icon: 'bolt', onClick: () => { window.dispatchEvent(new CustomEvent('pulse:send-to-intruder', { detail: { raw: t.id === currentId && raw ? raw.text : requestToRaw(t.request), targetURL: t.request.url } })) } },
+    { label: 'Send to Intruder', icon: 'bolt', onClick: () => { window.dispatchEvent(new CustomEvent('pulse:send-to-intruder', { detail: { raw: t.id === currentId && raw ? raw.text : requestToRaw(t.request), targetURL: t.id === currentId && raw ? raw.url : t.request.url } })) } },
     {
       icon: 'shield',
       label: 'Generate CSRF PoC',
       onClick: () => {
-        window.dispatchEvent(new CustomEvent('pulse:generate-csrf-poc', { detail: { raw: t.id === currentId && raw ? raw.text : requestToRaw(t.request), url: t.request.url } }))
+        window.dispatchEvent(new CustomEvent('pulse:generate-csrf-poc', { detail: { raw: t.id === currentId && raw ? raw.text : requestToRaw(t.request), url: t.id === currentId && raw ? raw.url : t.request.url } }))
       },
     },
     { label: t.history?.length ? 'Share last exchange' : 'Share request', icon: 'link', disabled: busy, onClick: () => setShareSource({ repeaterId: t.id, historyAt: t.history?.[t.history.length - 1]?.at }) },
@@ -570,7 +540,7 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
       label: 'Copy URL',
       separatorAfter: true,
       onClick: async () => {
-        await copyToClipboard(t.request.url, { label: 'URL' })
+        await copyToClipboard(t.id === currentId && raw ? rawToRequest(raw.text, raw.url).url : t.request.url, { label: 'URL' })
       },
     },
     {
@@ -596,11 +566,22 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
   const respError = entry && !entry.response ? entry.error : undefined
   const currentMark = currentId ? marks[currentId] : undefined
 
+  const selectHistory = (index: number) => {
+    const selectedEntry = hist[index]
+    if (!currentId || !selectedEntry) return
+    setHistIdx(index === hist.length - 1 ? null : index)
+    // Older history may contain only a response; keep the editable buffer
+    // in that case instead of inventing a request for the selected send.
+    if (selectedEntry.request) {
+      changeRaw({ text: requestToRaw(selectedEntry.request), url: selectedEntry.request.url, __id: currentId })
+    }
+  }
+
   // Params-tab edits write straight back into the raw buffer (query → URL,
   // form body → re-encoded body), Burp-style
   const editParam = (where: 'query' | 'body', name: string, value: string) => {
     if (!raw || !tab) return
-    const parsed = rawToRequest(raw.text, tab.request.url)
+    const parsed = rawToRequest(raw.text, raw.url)
     if ('error' in parsed) return
     const dec = (x: string) => {
       try {
@@ -639,7 +620,7 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
       if (!done) next.push(`${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
       parsed.body = encodeBody(new TextEncoder().encode(next.join('&')))
     }
-    setRaw({ text: requestToRaw({ ...parsed, id: '', truncated: false, timestamp: '', source: '' }), __id: currentId })
+    changeRaw({ text: requestToRaw({ ...parsed, id: '', truncated: false, timestamp: '', source: '' }), url: parsed.url, __id: currentId })
   }
 
   // Burp-style compare: current response vs the previous send
@@ -658,7 +639,7 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
   // parse the edited raw into a request-like object for the shared inspector
   const reqView = useMemo(() => {
     if (!raw || !tab) return tab ? tab.request : null
-    const parsed = rawToRequest(raw.text, tab.request.url)
+    const parsed = rawToRequest(raw.text, raw.url)
     if ('error' in parsed) return tab.request // fall back to the saved shape while typing
     return {
       method: parsed.method,
@@ -674,10 +655,11 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
   }, [raw, tab])
 
   return (
-    <div className="view padded row">
+    <div className="view padded row repeater-view">
       {shareSource && <ShareDialog source={shareSource} onClose={() => setShareSource(null)} />}
       <Split
         dir="h"
+        className="repeater-columns"
         storageKey="pulse.split.reptrail"
         initial={0.17}
         min={0.08}
@@ -798,7 +780,7 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
         }
         b={
           <div className="panel" style={{ flex: 1 }}>
-            <div className="panel-head">
+            <div className="panel-head repeater-actions">
               {/* common actions live left, next to the title */}
               <button className="btn primary" disabled={!tab || busy} onClick={send} title="Ctrl+Enter">
                 {busy ? <span className="spinner" /> : <Icon name="play" size={13} />}
@@ -830,9 +812,9 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
                 <span className="hist-nav" key={sentAt}>
                   <button
                     className="btn ghost sm icon-btn"
-                    title="Previous response"
-                    disabled={shownIdx <= 0}
-                    onClick={() => setHistIdx(Math.max(0, shownIdx - 1))}
+                    title="Previous request / response"
+                    disabled={busy || shownIdx <= 0}
+                    onClick={() => selectHistory(shownIdx - 1)}
                   >
                     <Icon name="chevronsLeft" size={12} />
                   </button>
@@ -841,9 +823,9 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
                   </span>
                   <button
                     className="btn ghost sm icon-btn"
-                    title="Next response"
-                    disabled={histIdx === null}
-                    onClick={() => setHistIdx(shownIdx + 1 >= hist.length ? null : shownIdx + 1)}
+                    title="Next request / response"
+                    disabled={busy || shownIdx >= hist.length - 1}
+                    onClick={() => selectHistory(shownIdx + 1)}
                   >
                     <Icon name="chevronRight" size={12} />
                   </button>
@@ -890,10 +872,17 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
                 </button>
               )}
             </div>
+            {draftState && (
+              <div className={`draft-status ${draftState.error ? 'failed' : ''}`} role="status" aria-live="polite">
+                <span>{draftState.error ? `Draft not saved: ${draftState.error}. Kept in this browser session. Retry before closing or reloading.` : draftState.pending ? (draftSaving ? 'Saving draft…' : 'Unsaved draft') : 'Draft saved'}</span>
+                {draftState.pending && <button className="btn sm" disabled={draftSaving} onClick={() => currentId && void flushDraft(currentId)}>Retry save</button>}
+              </div>
+            )}
             <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', padding: 0 }}>
               {raw ? (
                 <Split
                   dir={layout}
+                  className="repeater-editors"
                   storageKey={layout === 'v' ? 'pulse.split.repeater.v' : 'pulse.split.repeater.h'}
                   initial={layout === 'v' ? 0.55 : 0.5}
                   a={
@@ -901,20 +890,20 @@ export default function RepeaterView({ pulse, goProxy }: { pulse: PulseState; go
                       <RequestInspector
                         req={reqView}
                         raw={raw.text}
-                        onRawChange={(text) => setRaw({ text, __id: currentId })}
+                        onRawChange={(text) => changeRaw({ ...raw, text })}
                         onParamEdit={editParam}
                         extraMenu={(
                           [{
                             icon: 'shield' as const,
                             label: 'Generate CSRF PoC',
                             onClick: () => {
-                              window.dispatchEvent(new CustomEvent('pulse:generate-csrf-poc', { detail: { raw: raw.text, url: tab?.request.url } }))
+                              window.dispatchEvent(new CustomEvent('pulse:generate-csrf-poc', { detail: { raw: raw.text, url: raw.url } }))
                             },
                           }])
                         }
                         headerExtra={(
                           <>
-                            <ApplyPluginButton raw={raw.text} onApplied={(next) => setRaw({ text: next, __id: currentId })} />
+                            <ApplyPluginButton raw={raw.text} fallbackUrl={raw.url} onApplied={(next, url) => changeRaw({ ...raw, text: next, url })} />
                             <RequestOptions autoCL={autoCL} setAutoCL={setAutoCL} />
                           </>
                         )}

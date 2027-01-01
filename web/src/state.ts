@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import * as api from './api'
 import type { EditableRequest, Flow, FlowMeta, InterceptSummary, RepeaterTab, Status } from './types'
 import { armRepeaterTab } from './repeaterNav'
+import { rawToRequest, requestToRaw } from './components/RawEditor'
 
 const MAX_ROWS = 5000
 
@@ -10,6 +11,9 @@ export interface Toast {
   text: string
   kind: 'ok' | 'err'
 }
+
+export type RepeaterRaw = { text: string; url: string; __id: string | null }
+type RepeaterDraft = { raw: RepeaterRaw; pending: boolean; error: string | null }
 
 export function usePulse() {
   const [connected, setConnected] = useState(false)
@@ -27,6 +31,95 @@ export function usePulse() {
   const toastTimer = useRef<number | undefined>(undefined)
   const selectedIdRef = useRef<string | null>(null)
   selectedIdRef.current = selectedId
+
+  // Drafts belong to the application, not the mounted Repeater view. Keep the
+  // exact editor text and origin through tab/view navigation and async writes.
+  const repeaterDrafts = useRef(new Map<string, RepeaterDraft>()).current
+  const repeaterSaving = useRef(new Map<string, Promise<void>>()).current
+  const repeaterSending = useRef(new Set<string>()).current
+  const sendWriteBarrier = useRef(new Set<string>()).current
+  const draftTimers = useRef(new Map<string, number>()).current
+  const tabVersions = useRef(new Map<string, number>()).current
+  const [, redrawDrafts] = useState(0)
+  const touchTab = useCallback((id: string) => {
+    tabVersions.set(id, (tabVersions.get(id) ?? 0) + 1)
+    redrawDrafts((n) => n + 1)
+  }, [tabVersions])
+
+  const repeaterRefresh = useCallback(async () => {
+    const versions = new Map(tabVersions)
+    const r = await api.listRepeater()
+    setRepeaterTabs((prev) => {
+      const changed = (id: string) => versions.get(id) !== tabVersions.get(id)
+      const incoming = r.tabs.flatMap((tab) => {
+        if (!changed(tab.id)) return [tab]
+        const current = prev.find((t) => t.id === tab.id)
+        return current ? [current] : []
+      })
+      // An older list response must not delete a locally changed/created tab.
+      return [...incoming, ...prev.filter((t) => changed(t.id) && !r.tabs.some((x) => x.id === t.id))]
+    })
+  }, [tabVersions])
+
+  const flushRepeaterDraft = useCallback((id: string): Promise<void> => {
+    const running = repeaterSaving.get(id)
+    if (running) return running
+    if (sendWriteBarrier.has(id)) return Promise.resolve()
+    window.clearTimeout(draftTimers.get(id))
+    draftTimers.delete(id)
+    const task = (async () => {
+      let draft = repeaterDrafts.get(id)
+      while (draft?.pending && !sendWriteBarrier.has(id)) {
+        const snapshot = draft
+        snapshot.error = null
+        touchTab(id)
+        try {
+          const saved = await api.updateRepeaterTab(id, rawToRequest(snapshot.raw.text, snapshot.raw.url))
+          // PUT returns the updated tab; it does not broadcast an SSE event.
+          setRepeaterTabs((prev) => prev.map((t) => t.id === id ? saved : t))
+          if (repeaterDrafts.get(id) === snapshot && !sendWriteBarrier.has(id)) snapshot.pending = false
+        } catch (e) {
+          if (repeaterDrafts.get(id) === snapshot) {
+            snapshot.error = e instanceof Error ? e.message : 'Could not save this draft.'
+            break
+          }
+        } finally {
+          touchTab(id)
+        }
+        draft = repeaterDrafts.get(id)
+      }
+    })()
+    repeaterSaving.set(id, task)
+    redrawDrafts((n) => n + 1)
+    void task.finally(() => { repeaterSaving.delete(id); redrawDrafts((n) => n + 1) })
+    return task
+  }, [repeaterDrafts, repeaterSaving, sendWriteBarrier, draftTimers, touchTab])
+
+  const editRepeaterDraft = useCallback((raw: RepeaterRaw) => {
+    if (!raw.__id) return
+    const id = raw.__id
+    repeaterDrafts.set(id, { raw, pending: true, error: null })
+    touchTab(id)
+    window.clearTimeout(draftTimers.get(id))
+    draftTimers.set(id, window.setTimeout(() => void flushRepeaterDraft(id), 800))
+  }, [repeaterDrafts, draftTimers, flushRepeaterDraft, touchTab])
+
+  useEffect(() => {
+    const retry = () => { for (const [id, d] of repeaterDrafts) if (d.pending) void flushRepeaterDraft(id) }
+    const warn = (e: BeforeUnloadEvent) => {
+      if (repeaterSending.size || [...repeaterDrafts.values()].some((d) => d.pending)) {
+        e.preventDefault()
+        e.returnValue = ''
+      }
+    }
+    window.addEventListener('online', retry)
+    window.addEventListener('beforeunload', warn)
+    return () => {
+      window.removeEventListener('online', retry)
+      window.removeEventListener('beforeunload', warn)
+      for (const timer of draftTimers.values()) window.clearTimeout(timer)
+    }
+  }, [repeaterDrafts, repeaterSending, draftTimers, flushRepeaterDraft])
 
   const notify = useCallback((text: string, kind: Toast['kind'] = 'ok') => {
     setToastLeaving(false)
@@ -81,7 +174,7 @@ export function usePulse() {
         })
         .catch(() => alive && setApiError(true))
     const refreshIntercept = () => api.getIntercept().then((s) => alive && setIntercept(s)).catch(() => {})
-    const refreshRepeater = () => api.listRepeater().then((r) => alive && setRepeaterTabs(r.tabs)).catch(() => {})
+    const refreshRepeater = () => repeaterRefresh().catch(() => {})
     const refreshInterceptSoon = debounce(refreshIntercept, 150)
 
     api
@@ -235,8 +328,7 @@ export function usePulse() {
       try {
         const tab = await api.createRepeaterTab({ flowId })
         armRepeaterTab(tab.id)
-        const r = await api.listRepeater()
-        setRepeaterTabs(r.tabs)
+        await repeaterRefresh()
         notify(`Sent to Repeater (${tab.id})`)
         return true
       } catch (e) {
@@ -244,7 +336,7 @@ export function usePulse() {
         return false
       }
     },
-    [notify],
+    [notify, repeaterRefresh],
   )
 
   // Intercept's held requests are not flows — same outcome from a parsed
@@ -254,8 +346,7 @@ export function usePulse() {
       try {
         const tab = await api.createRepeaterTab({ request })
         armRepeaterTab(tab.id)
-        const r = await api.listRepeater()
-        setRepeaterTabs(r.tabs)
+        await repeaterRefresh()
         notify(`Sent to Repeater (${tab.id})`)
         return true
       } catch (e) {
@@ -263,7 +354,7 @@ export function usePulse() {
         return false
       }
     },
-    [notify],
+    [notify, repeaterRefresh],
   )
 
   // blank tab with a sensible default request (API needs flowId or request)
@@ -278,42 +369,63 @@ export function usePulse() {
           body: '',
         },
       })
-      const r = await api.listRepeater()
-      setRepeaterTabs(r.tabs)
+      await repeaterRefresh()
       return tab.id
     } catch (e) {
       notify(`New tab failed: ${(e as Error).message}`, 'err')
       return null
     }
-  }, [notify])
+  }, [notify, repeaterRefresh])
 
   const repeaterSend = useCallback(
     async (id: string, request?: EditableRequest) => {
-      const r0 = await api.sendRepeaterTab(id, request)
-      const fl = r0.flow
-      if (fl.state === 'error') {
-        notify(`Send failed: ${fl.error ?? 'unknown error'}`, 'err')
-      } else if (fl.response) {
-        notify(`Sent · ${fl.response.statusCode} ${fl.response.reason || ''} · ${fl.response.durationMs}ms`)
-      } else {
-        notify('Sent · no response')
+      if (repeaterSending.has(id)) return
+      repeaterSending.add(id)
+      sendWriteBarrier.add(id)
+      touchTab(id)
+      try {
+        // POST /send writes its snapshot before performing the request. No PUT
+        // may race that write; finish an existing PUT before sending snapshot A.
+        await repeaterSaving.get(id)
+        const r0 = await api.sendRepeaterTab(id, request)
+        const fl = r0.flow
+        if (fl.state === 'error') {
+          notify(`Send failed: ${fl.error ?? 'unknown error'}`, 'err')
+        } else if (fl.response) {
+          notify(`Sent · ${fl.response.statusCode} ${fl.response.reason || ''} · ${fl.response.durationMs}ms`)
+        } else {
+          notify('Sent · no response')
+        }
+        await repeaterRefresh()
+      } finally {
+        // Even a failed send may have written A. Re-save the latest editor
+        // snapshot B, and keep it pending/protected if that write fails.
+        const draft = repeaterDrafts.get(id)
+        if (draft) draft.pending = true
+        sendWriteBarrier.delete(id)
+        touchTab(id)
+        await flushRepeaterDraft(id)
+        repeaterSending.delete(id)
+        touchTab(id)
       }
-      const r = await api.listRepeater()
-      setRepeaterTabs(r.tabs)
     },
-    [notify],
+    [notify, repeaterRefresh, repeaterSending, repeaterSaving, repeaterDrafts, sendWriteBarrier, flushRepeaterDraft, touchTab],
   )
 
   const repeaterSave = useCallback(async (id: string, request: EditableRequest) => {
-    await api.updateRepeaterTab(id, request)
-    const r = await api.listRepeater()
-    setRepeaterTabs(r.tabs)
-  }, [])
+    editRepeaterDraft({ __id: id, text: requestToRaw(request as RepeaterTab['request']), url: request.url })
+    await flushRepeaterDraft(id)
+  }, [editRepeaterDraft, flushRepeaterDraft])
 
   const repeaterDelete = useCallback(async (id: string) => {
+    if (repeaterSending.has(id)) return
+    window.clearTimeout(draftTimers.get(id))
+    await repeaterSaving.get(id)
     await api.deleteRepeaterTab(id)
+    repeaterDrafts.delete(id)
+    touchTab(id)
     setRepeaterTabs((prev) => prev.filter((t) => t.id !== id))
-  }, [])
+  }, [repeaterSending, repeaterSaving, repeaterDrafts, draftTimers, touchTab])
 
   return {
     connected,
@@ -333,6 +445,12 @@ export function usePulse() {
     forwardPending,
     dropPending,
     repeaterTabs,
+    repeaterDrafts,
+    repeaterSaving,
+    repeaterSending,
+    editRepeaterDraft,
+    flushRepeaterDraft,
+    repeaterRefresh,
     sendToRepeater,
     sendRequestToRepeater,
     newRepeaterTab,

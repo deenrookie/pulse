@@ -52,16 +52,16 @@
 
 ```bash
 # macOS（Apple Silicon）
-curl -L https://github.com/deenrookie/pulse/releases/download/v0.3.11/pulse_0.3.11_darwin_arm64.tar.gz | tar xz && chmod +x pulse && ./pulse
+curl -L https://github.com/deenrookie/pulse/releases/download/v0.3.12/pulse_0.3.12_darwin_arm64.tar.gz | tar xz && chmod +x pulse && ./pulse
 
 # Linux（x64）
-curl -L https://github.com/deenrookie/pulse/releases/download/v0.3.11/pulse_0.3.11_linux_amd64.tar.gz | tar xz && chmod +x pulse && ./pulse
+curl -L https://github.com/deenrookie/pulse/releases/download/v0.3.12/pulse_0.3.12_linux_amd64.tar.gz | tar xz && chmod +x pulse && ./pulse
 ```
 
 ```powershell
 # Windows（x64）— PowerShell
-curl.exe -L -o pulse.zip https://github.com/deenrookie/pulse/releases/download/v0.3.11/pulse_0.3.11_windows_amd64.zip
-Expand-Archive pulse.zip -Force; .\pulse.exe
+curl.exe -L -o pulse.zip https://github.com/deenrookie/pulse/releases/download/v0.3.12/pulse_0.3.12_windows_amd64.zip
+Expand-Archive pulse.zip -DestinationPath pulse-0.3.12 -Force; .\pulse-0.3.12\pulse.exe
 ```
 
 压缩包内含 `pulse`（内嵌 Web UI 的二进制）和 `README.md`；升级版本时替换 URL 中的版本号即可。
